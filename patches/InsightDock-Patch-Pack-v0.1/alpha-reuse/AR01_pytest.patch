@@ -1,0 +1,57 @@
+diff --git a/_import/idea2poc/backend/tests/test_flow.py b/_import/idea2poc/backend/tests/test_flow.py
+index 7580d7a..f53b515 100644
+--- a/_import/idea2poc/backend/tests/test_flow.py
++++ b/_import/idea2poc/backend/tests/test_flow.py
+@@ -300,3 +300,52 @@ def test_fake_fail_rate_limit_and_quota_kinds():
+             assert ("per day" in s["error"]) == (kind == "quota")
+             s = c.post(f"/api/projects/{s['id']}/retry?wait=true").json()
+             assert s["status"] == "waiting"            # times=1：重試就成功
++
++
++def test_concurrent_same_decision_advances_research_once(monkeypatch):
++    """AR01: Alpha 的四路同決策測試，改用 MVP 現有 API / fake registry。"""
++    from concurrent.futures import ThreadPoolExecutor
++    from threading import Barrier, Lock
++
++    from backend.app import db, registry
++
++    original = registry.FAKES["research"]
++    count = 0
++    lock = Lock()
++
++    def counted(state):
++        nonlocal count
++        with lock:
++            count += 1
++        return original(state)
++
++    monkeypatch.setitem(registry.FAKES, "research", counted)
++    with TestClient(app) as c:
++        pid, s = _to_research(c)
++        assert s["pending_checkpoint"]["kind"] == "confirm_brief"
++        cid = s["pending_checkpoint"]["id"]
++        url = f"/api/projects/{pid}/checkpoints/{cid}/decision?wait=true"
++        ready = Barrier(4, timeout=10)
++
++        def submit():
++            ready.wait()
++            return c.post(url, json={"option_ids": ["approve"]})
++
++        with ThreadPoolExecutor(max_workers=4) as pool:
++            futures = [pool.submit(submit) for _ in range(4)]
++            responses = [f.result(timeout=30) for f in futures]
++
++        assert [r.status_code for r in responses] == [202] * 4
++        assert all(r.json()["id"] == pid for r in responses)
++        # 重送者可能在得勝者完成前回應；讀最終快照而非要求四份相同。
++        final = c.get(f"/api/projects/{pid}")
++        assert final.status_code == 200
++        assert final.json()["status"] == "waiting"
++        assert final.json()["pending_checkpoint"]["kind"] == "select_mvp"
++        assert count == 1
++        assert sum(t["stage"] == "research" for t in db.list_tasks(pid)) == 1
++        assert sum(e["type"] == "checkpoint_decided"
++                   for e in db.events_after(pid, 0)) == 1
++        report = c.get(f"/api/projects/{pid}/artifacts/research_report")
++        assert report.status_code == 200
++        assert report.json()["version"] == 1

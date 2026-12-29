@@ -1,0 +1,54 @@
+diff --git a/_import/idea2poc/backend/app/db.py b/_import/idea2poc/backend/app/db.py
+index b4fa025..2d11f33 100644
+--- a/_import/idea2poc/backend/app/db.py
++++ b/_import/idea2poc/backend/app/db.py
+@@ -360,8 +360,8 @@ def claim_decision(pid: str, cid: str, decision: dict, supersede: bool = False)
+     """原子地把 pending → decided、專案改成執行中；只有第一個呼叫者回 True（重複送出只算一次）。
+     同一個交易，中途被關掉不會只做一半。supersede：重新產生時舊卡一起作廢。"""
+     with conn() as c:
+-        cur = c.execute("UPDATE checkpoints SET status='decided',decision=?,decided_at=?,superseded=? WHERE id=? AND status='pending' AND COALESCE(superseded,0)=0",
+-                        (_j(decision), now(), int(supersede), cid))
++        cur = c.execute("UPDATE checkpoints SET status='decided',decision=?,decided_at=?,superseded=? WHERE id=? AND project_id=? AND status='pending' AND COALESCE(superseded,0)=0",
++                        (_j(decision), now(), int(supersede), cid, pid))
+         if cur.rowcount != 1:
+             return False
+         c.execute("UPDATE projects SET status='running',waiting_for=NULL,updated_at=? WHERE id=?", (now(), pid))
+diff --git a/_import/idea2poc/backend/tests/test_fix002_checkpoint_scope.py b/_import/idea2poc/backend/tests/test_fix002_checkpoint_scope.py
+new file mode 100644
+index 0000000..7fe49be
+--- /dev/null
++++ b/_import/idea2poc/backend/tests/test_fix002_checkpoint_scope.py
+@@ -0,0 +1,33 @@
++"""FIX-002 (M07): scope the existing atomic claim by project identity."""
++import os
++from pathlib import Path
++from tempfile import TemporaryDirectory
++from unittest import TestCase
++from unittest.mock import patch
++
++from backend.app import db
++
++
++class TestCheckpointScope(TestCase):
++    def test_wrong_project_cannot_claim_then_owner_claims_once(self):
++        with TemporaryDirectory() as folder:
++            with patch.dict(os.environ, {"IDEA2POC_DB": str(Path(folder) / "test.db")}):
++                db.init_db()
++                owner = db.create_project("owner", "owner", {})["id"]
++                other = db.create_project("other", "other", {})["id"]
++                cp, _ = db.get_or_create_pending_checkpoint(
++                    owner, "clarify", "confirm_brief", "approve?",
++                    [{"id": "approve"}], False, False, {})
++                cid = cp["id"]
++                for pid in (owner, other):
++                    db.update_project(pid, status="waiting")
++                decision = {"option_ids": ["approve"], "text": ""}
++                self.assertFalse(db.claim_decision(other, cid, decision))
++                self.assertEqual(db.get_checkpoint(cid)["status"], "pending")
++                self.assertEqual(db.get_project(other)["status"], "waiting")
++                self.assertEqual(db.get_project(owner)["status"], "waiting")
++                self.assertTrue(db.claim_decision(owner, cid, decision))
++                self.assertFalse(db.claim_decision(owner, cid, decision))
++                self.assertEqual(db.get_checkpoint(cid)["user_decision"], decision)
++                self.assertEqual(db.get_project(owner)["status"], "running")
++                self.assertEqual(db.get_project(other)["status"], "waiting")

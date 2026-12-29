@@ -1,0 +1,153 @@
+diff --git a/_import/idea2poc/backend/app/failure.py b/_import/idea2poc/backend/app/failure.py
+index 30b7398..9500b2e 100644
+--- a/_import/idea2poc/backend/app/failure.py
++++ b/_import/idea2poc/backend/app/failure.py
+@@ -43,8 +43,22 @@ def plain(e: BaseException) -> str:
+     return PLAIN.get(getattr(e, "error_kind", ""), PLAIN["exception"])
+ 
+ 
++def safe_text(text: str) -> str:
++    """Reuse the existing credential/image scrubber before saving diagnostics."""
++    from backend.agents.common import llm
++    return llm.mask(text)
++
++
++def error_text(e: BaseException) -> str:
++    return safe_text(str(e) or repr(e))
++
++
++def safe_problems(problems: Optional[list[str]]) -> Optional[list[str]]:
++    return None if problems is None else [safe_text(str(p)) for p in problems]
++
++
+ def tb_text(e: BaseException) -> str:
+-    return "".join(traceback.format_exception(type(e), e, e.__traceback__))[-6000:]
++    return safe_text("".join(traceback.format_exception(type(e), e, e.__traceback__)))[-6000:]
+ 
+ 
+ def _last_event(pid: str, types: tuple[str, ...]) -> Optional[dict]:
+@@ -57,14 +71,15 @@ def _last_event(pid: str, types: tuple[str, ...]) -> Optional[dict]:
+ def clip_output(out: dict, limit: int = 20000) -> str:
+     import json
+     try:
+-        return json.dumps(out, ensure_ascii=False, default=str)[:limit]
++        raw = json.dumps(out, ensure_ascii=False, default=str)
+     except Exception:  # noqa: BLE001
+-        return repr(out)[:limit]
++        raw = repr(out)
++    return safe_text(raw)[:limit]
+ 
+ 
+ def on_graph_error(pid: str, e: BaseException) -> dict:
+     """orchestrator 抓到 graph 例外時呼叫：回傳要放進 error 事件的欄位（step／stage／agent／task／kind／traceback）。"""
+-    msg = str(e) or repr(e)
++    msg = error_text(e)
+     info = {"error": msg, "retryable": True, "traceback": tb_text(e)}
+     ev = _last_event(pid, ("agent_failed",))
+     if ev and (ev["data"].get("error") or "") == msg:
+diff --git a/_import/idea2poc/backend/app/graph.py b/_import/idea2poc/backend/app/graph.py
+index 6782c76..04ae481 100644
+--- a/_import/idea2poc/backend/app/graph.py
++++ b/_import/idea2poc/backend/app/graph.py
+@@ -130,12 +130,12 @@ def agent_node(key: str, stage: str, outputs: list[str], task: str | None = None
+                     events.emit(pid, "budget_exceeded", budget.status(pid))
+             elif getattr(e, "error_kind", None) == "llm":
+                 kind = "llm"
+-            db.finish_task(tid, str(e), kind)
++            db.finish_task(tid, failure.error_text(e), kind)
+             if kind == "validation" and isinstance(out, dict):      # 留下被擋下的原始輸出（截斷），事後才查得到 AI 到底回了什麼
+                 events.emit(pid, "agent_output_rejected", {"agent": agent, "task": label, "step": key,
+                                                            "output": failure.clip_output(out)})
+-            events.emit(pid, "agent_failed", {"agent": agent, "task": label, "step": key, "stage": stage, "kind": kind, "error": str(e),
+-                                              "problems": getattr(e, "problems", None), "retryable": True,
++            events.emit(pid, "agent_failed", {"agent": agent, "task": label, "step": key, "stage": stage, "kind": kind, "error": failure.error_text(e),
++                                              "problems": failure.safe_problems(getattr(e, "problems", None)), "retryable": True,
+                                               "traceback": failure.tb_text(e)})
+             raise
+         db.finish_task(tid)
+diff --git a/_import/idea2poc/backend/app/orchestrator.py b/_import/idea2poc/backend/app/orchestrator.py
+index 522b489..9011dc8 100644
+--- a/_import/idea2poc/backend/app/orchestrator.py
++++ b/_import/idea2poc/backend/app/orchestrator.py
+@@ -60,10 +60,10 @@ class Orchestrator:
+                     db.mark_interrupted(pid)
+                     return
+                 if unclose:
+-                    log.exception("重新打開沒有完成，恢復成已結案：%s", pid)
++                    log.error("重新打開沒有完成，恢復成已結案：%s\n%s", pid, failure.tb_text(e))
+                     self._back_to_closed(pid)
+                     return
+-                db.update_project(pid, status="failed", error=str(e) or repr(e), waiting_for=None)
++                db.update_project(pid, status="failed", error=failure.error_text(e), waiting_for=None)
+                 events.emit(pid, "error", failure.on_graph_error(pid, e))
+             self._tell_iteration(pid)
+ 
+@@ -73,8 +73,8 @@ class Orchestrator:
+         from .iteration import changes
+         try:
+             changes.sync(pid)
+-        except Exception:  # noqa: BLE001
+-            log.exception("改版紀錄沒有更新：%s", pid)
++        except Exception as e:  # noqa: BLE001
++            log.error("改版紀錄沒有更新：%s\n%s", pid, failure.tb_text(e))
+ 
+     @staticmethod
+     def _back_to_closed(pid: str) -> None:
+diff --git a/_import/idea2poc/backend/tests/test_fix005_failure_mask.py b/_import/idea2poc/backend/tests/test_fix005_failure_mask.py
+new file mode 100644
+index 0000000..34b2607
+--- /dev/null
++++ b/_import/idea2poc/backend/tests/test_fix005_failure_mask.py
+@@ -0,0 +1,52 @@
++"""FIX-005 (M09): do not store credentials in graph failure diagnostics."""
++import json
++
++from fastapi.testclient import TestClient
++
++from backend.app import contracts, db, failure, registry
++from backend.app.main import app
++
++
++KEY = "sk-" + "FIXTUREONLYNOTAREALKEY" * 2
++
++
++def test_rejected_output_and_traceback_are_masked_before_clip():
++    raw = {"diagnostic": "x" * 100 + KEY}
++    result = failure.clip_output(raw, limit=130)
++    assert "sk-FIXTURE" not in result
++    try:
++        try:
++            raise ValueError(KEY)
++        except ValueError as exc:
++            raise RuntimeError("outer " + KEY) from exc
++    except RuntimeError as exc:
++        assert KEY not in failure.tb_text(exc)
++        assert KEY not in failure.error_text(exc)
++
++
++def test_graph_failure_surfaces_do_not_expose_fixture_key(monkeypatch, tmp_path):
++    monkeypatch.setenv("IDEA2POC_AGENTS", "fake")
++    monkeypatch.setenv("IDEA2POC_DB", str(tmp_path / "fix005.db"))
++
++    def broken(_state):
++        raise contracts.ContractError("pm_clarify", ["synthetic failure " + KEY])
++
++    monkeypatch.setitem(registry.FAKES, "pm_clarify", broken)
++    with TestClient(app) as client:
++        response = client.post("/api/projects?wait=true", json={"idea": "synthetic"})
++        assert response.status_code < 300
++        state = response.json()
++        assert state["status"] == "failed"
++        pid = state["id"]
++        assert "synthetic failure" in state["error"]
++        assert KEY not in state["error"]
++        tasks = db.list_tasks(pid)
++        assert tasks[0]["error_kind"] == "validation"
++        assert KEY not in tasks[0]["error"]
++        events = [e for e in db.events_after(pid, 0)
++                  if e["type"] in ("agent_failed", "error")]
++        assert {e["type"] for e in events} == {"agent_failed", "error"}
++        assert all(e["data"]["kind"] == "validation" for e in events)
++        assert all(KEY not in json.dumps(e, ensure_ascii=False) for e in events)
++        assert "synthetic failure" in events[0]["data"]["problems"][0]
++        assert KEY not in json.dumps(failure.for_project(db.get_project(pid)), ensure_ascii=False)

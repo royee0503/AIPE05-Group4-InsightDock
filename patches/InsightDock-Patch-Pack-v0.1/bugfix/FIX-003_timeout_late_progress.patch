@@ -1,0 +1,89 @@
+diff --git a/_import/idea2poc/backend/app/runner.py b/_import/idea2poc/backend/app/runner.py
+index 4fa48a0..6bd4878 100644
+--- a/_import/idea2poc/backend/app/runner.py
++++ b/_import/idea2poc/backend/app/runner.py
+@@ -5,6 +5,7 @@ from __future__ import annotations
+ import contextvars
+ import inspect
+ import os
++import threading
+ import time
+ from typing import Optional
+ from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutTimeout
+@@ -58,14 +59,21 @@ def run_with_timeout(fn, state: dict, key: str, on_progress=None) -> dict:
+     t = timeout_for(key)
+     ctx = contextvars.copy_context()
+     args = (state,)
++    mono_deadline = time.monotonic() + t
++    finished = threading.Event()
++
++    def guarded_progress(message):
++        # 不阻塞逾時處理；已開始的 callback 仍可能完成。
++        if not finished.is_set() and time.monotonic() < mono_deadline:
++            on_progress(message)
++
+     if on_progress is not None:
+         try:
+             if len([p for p in inspect.signature(fn).parameters.values()
+                     if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)]) >= 2:
+-                args = (state, on_progress)
++                args = (state, guarded_progress)
+         except (TypeError, ValueError):
+             pass
+-    mono_deadline = time.monotonic() + t
+     if isinstance(state, dict):
+         state["_step_deadline"] = time.time() + t
+ 
+@@ -83,3 +91,5 @@ def run_with_timeout(fn, state: dict, key: str, on_progress=None) -> dict:
+         if isinstance(state, dict):
+             state.pop("_step_deadline", None)
+         raise AgentTimeout(f"agent '{key}' 超過 {t:g} 秒未回應（IDEA2POC_TIMEOUT_{key.upper()} 可調整）") from None
++    finally:
++        finished.set()
+diff --git a/_import/idea2poc/backend/tests/test_fix003_late_progress.py b/_import/idea2poc/backend/tests/test_fix003_late_progress.py
+new file mode 100644
+index 0000000..0dd7be5
+--- /dev/null
++++ b/_import/idea2poc/backend/tests/test_fix003_late_progress.py
+@@ -0,0 +1,41 @@
++"""FIX-003 (M04): a timed-out worker must not emit fresh progress."""
++from threading import Event
++from unittest import TestCase
++from unittest.mock import patch
++
++from backend.app import runner
++
++
++class TestLateProgress(TestCase):
++    def test_late_callback_is_dropped(self):
++        release, done = Event(), Event()
++        seen = []
++
++        def agent(state, progress):
++            try:
++                release.wait(5)
++                progress("late")
++                return state
++            finally:
++                done.set()
++
++        try:
++            with patch.object(runner, "timeout_for", return_value=0.1):
++                with self.assertRaises(runner.AgentTimeout):
++                    runner.run_with_timeout(agent, {}, "research", seen.append)
++        finally:
++            release.set()
++        self.assertTrue(done.wait(5), "worker did not finish")
++        self.assertEqual(seen, [])
++
++    def test_normal_progress_still_works(self):
++        seen = []
++
++        def agent(state, progress):
++            progress("early")
++            return {"ok": True}
++
++        with patch.object(runner, "timeout_for", return_value=5):
++            self.assertEqual(runner.run_with_timeout(agent, {}, "research", seen.append),
++                             {"ok": True})
++        self.assertEqual(seen, ["early"])

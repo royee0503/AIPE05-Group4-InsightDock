@@ -1,0 +1,71 @@
+diff --git a/_import/idea2poc/backend/app/usage.py b/_import/idea2poc/backend/app/usage.py
+index bb49f71..fe758c7 100644
+--- a/_import/idea2poc/backend/app/usage.py
++++ b/_import/idea2poc/backend/app/usage.py
+@@ -67,10 +67,14 @@ def in_flight(key: str, rec: dict, cost_usd: float) -> None:
+ def try_register_sink() -> None:
+     try:
+         from backend.agents.common import llm  # type: ignore
++        from . import budget
+         llm.set_usage_sink(sink)
+         llm.set_journal(in_flight, db.landed)
++        llm.set_budget_provider(budget.provider, budget.scope)
+     except Exception:
+-        return
++        # 這三個 hook 是 backend 的必要啟動條件，不能留下未受控的模型入口。
++        # 固定錯誤文字，避免初始化例外帶出設定內容。
++        raise RuntimeError("LLM accounting initialization failed") from None
+     try:                                   # 額度帳本先建好，不等第一次（可能同時好幾個）呼叫才建
+         llm.quota.init()
+     except Exception as e:  # noqa: BLE001  # 建不起來不擋啟動（看預錄不需要帳本）；真的要呼叫模型時會再試，並回報原因
+@@ -91,9 +95,4 @@ def try_register_sink() -> None:
+             llm.set_deadline_provider(runner.remaining)
+     except Exception:
+         pass
+-    try:                                   # 預算以後端為唯一標準（llm.py 實作 set_budget_provider 後自動生效）
+-        from . import budget
+-        if hasattr(llm, "set_budget_provider"):
+-            llm.set_budget_provider(budget.provider, budget.scope)
+-    except Exception:
+-        pass
++    # Budget provider 已在必要啟動條件中註冊。
+diff --git a/_import/idea2poc/backend/tests/test_fix004_accounting_startup.py b/_import/idea2poc/backend/tests/test_fix004_accounting_startup.py
+new file mode 100644
+index 0000000..3457241
+--- /dev/null
++++ b/_import/idea2poc/backend/tests/test_fix004_accounting_startup.py
+@@ -0,0 +1,34 @@
++"""FIX-004 (M10): an incomplete startup registration must be a hard error."""
++from types import SimpleNamespace
++from unittest import TestCase
++from unittest.mock import Mock, patch
++
++from backend.agents import common
++from backend.app import budget, db, usage
++
++
++class TestAccountingStartup(TestCase):
++    def fake_llm(self):
++        return SimpleNamespace(set_usage_sink=Mock(), set_journal=Mock(),
++                               set_budget_provider=Mock(), quota=SimpleNamespace(init=Mock()),
++                               set_progress_sink=Mock(), set_deadline_provider=Mock())
++
++    def test_required_registration_failure_propagates(self):
++        for hook in ("set_usage_sink", "set_journal", "set_budget_provider"):
++            with self.subTest(hook=hook):
++                fake = self.fake_llm()
++                getattr(fake, hook).side_effect = ValueError("synthetic private value")
++                with patch.object(common, "llm", fake, create=True):
++                    with self.assertRaisesRegex(RuntimeError, "^LLM accounting initialization failed$") as error:
++                        usage.try_register_sink()
++                    self.assertTrue(error.exception.__suppress_context__)
++                    fake.quota.init.assert_not_called()
++
++    def test_all_required_hooks_are_wired(self):
++        fake = self.fake_llm()
++        with patch.object(common, "llm", fake, create=True):
++            usage.try_register_sink()
++        fake.set_usage_sink.assert_called_once_with(usage.sink)
++        fake.set_journal.assert_called_once_with(usage.in_flight, db.landed)
++        fake.set_budget_provider.assert_called_once_with(budget.provider, budget.scope)
++        fake.quota.init.assert_called_once_with()
